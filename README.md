@@ -1,22 +1,28 @@
-# 28% of These Job Postings Are Re-Scrapes: a dbt + DuckDB Pipeline
+# 28% of These Job Postings Are Re-Scrapes
 
-[![dbt build & publish](https://github.com/sneha-ae/dbt-duckdb-pipeline/actions/workflows/dbt_build.yml/badge.svg)](https://github.com/sneha-ae/dbt-duckdb-pipeline/actions/workflows/dbt_build.yml)
+### A dbt + DuckDB pipeline that counts jobs, not rows
 
-Roughly 28% of the rows in this dataset are the same job scraped again. Counting rows would overstate how many jobs exist, so I built a pipeline that measures it.
-
-- Models ~692k real data job postings (Jul 2025 to Jun 2026) into staging and mart tables
-- Guards the output with **enforced contracts**, **unit tests** and a **reconciliation test**
-- Rebuilds on GitHub Actions and publishes the finished warehouse, so anyone can query it without cloning
-
-Built from Luke Barousse's *dbt for Data Analytics & Engineering* course (Project 1), then extended on my own. The additions are listed below.
+[![dbt build](https://github.com/sneha-ae/dbt-duckdb-pipeline/actions/workflows/dbt_build.yml/badge.svg)](https://github.com/sneha-ae/dbt-duckdb-pipeline/actions/workflows/dbt_build.yml)
 
 
-![Pipeline overview](img/cover.png)
+![Pipeline overview](img/overview.svg)
 
+I wanted to learn how to make a pipeline trustworthy, so I started by asking what one row in this dataset actually means.
+
+The dataset has **691,950 rows**. Only **491,140** are different jobs. A scraper visits a job again and again while it stays online, and every visit becomes a row. Counting rows makes the market look about 40% bigger than it is.
+
+So I built a pipeline that counts jobs, and added checks so it can be trusted: enforced contracts, unit tests, a reconciliation test, and CI on GitHub Actions. One unit test caught a real bug (see below).
 
 ---
 
 ## 🔎 Key finding
+
+```text
+All rows scraped    691,950  ████████████
+Rows with a job_id  685,695  ████████████
+Distinct jobs       491,140  █████████
+Re-scrapes          194,555  ███
+```
 
 | Metric | Value |
 |---|---|
@@ -25,12 +31,10 @@ Built from Luke Barousse's *dbt for Data Analytics & Engineering* course (Projec
 | Distinct jobs | 491,140 |
 | Re-scraped rows (job already seen) | 194,555 (~28%) |
 | Average scrapes per job | 1.4 |
-| Longest a posting stayed live | 289 days |
+| Longest a posting stayed live (first to last scrape) | 289 days |
 | Scrape days covered | 362 (2025-07-01 to 2026-06-30) |
 
-6,255 rows have no `job_id`, so they are left out of the lifecycle mart.
-
-I made one new mart for this, `fct_job_posting_lifecycle`. It has one row per job, with `first_seen`, `last_seen`, `times_scraped`, `days_seen` and `days_live`. Every number above was checked against the built database. Data: job postings from [datanerd.tech](https://datanerd.tech).
+6,255 rows have no `job_id`, so they are left out of the lifecycle mart. Every number above was checked against the built database.
 
 ---
 
@@ -38,13 +42,12 @@ I made one new mart for this, `fct_job_posting_lifecycle`. It has one row per jo
 
 | What I built | How I did it | Where to look |
 |---|---|---|
-| Layered models | A `stg_` view and `fct_` tables | [`analytics/models/`](analytics/models) |
-| Enforced contracts | Column names and types fixed on all 4 marts | [`_marts__models.yml`](analytics/models/marts/_marts__models.yml) |
-| Unit tests | 3 tests on `fct_monthly_summary` | [`_marts__unit_tests.yml`](analytics/models/marts/_marts__unit_tests.yml) |
-| Reconciliation test | Summary total must equal the staging row count | [`assert_summary_matches_staging.sql`](analytics/tests/assert_summary_matches_staging.sql) |
-| Original mart | One row per job, with first and last seen | [`fct_job_posting_lifecycle.sql`](analytics/models/marts/fct_job_posting_lifecycle.sql) |
-| CI | Builds on pull requests, publishes on `main` | [`dbt_build.yml`](.github/workflows/dbt_build.yml) |
-| Published warehouse | One `ATTACH`, open to anyone | [Query it](#-query-the-published-warehouse) |
+| Layered models | A `stg_` view and `fct_` tables | [models](analytics/models) |
+| Enforced contracts | Column names and types fixed on all 4 marts | [marts yml](analytics/models/marts/_marts__models.yml) |
+| Unit tests | 3 tests on `fct_monthly_summary` | [unit tests](analytics/models/marts/_marts__unit_tests.yml) |
+| Reconciliation test | Summary total must equal the staging row count | [test](analytics/tests/assert_summary_matches_staging.sql) |
+| Original mart | One row per job, with first and last seen | [lifecycle mart](analytics/models/marts/fct_job_posting_lifecycle.sql) |
+| CI | Builds and tests on pull requests, pushes to `main` and every week | [workflow](.github/workflows/dbt_build.yml) |
 
 ---
 
@@ -62,9 +65,9 @@ The raw parquet source feeds one staging view. Four mart tables are built from i
 
 ![dbt tests](img/tests.png)
 
-### A bug the unit tests caught
+### 🐛 A bug the unit tests caught
 
-A unit test for a month with zero remote postings failed. The model used an inner `JOIN`, which silently dropped any month with no remote postings. The fix was a `LEFT JOIN` with `COALESCE`.
+A unit test for a month with zero remote postings failed. The model used an inner `JOIN`, which silently dropped any month with no remote postings. The fix was a `LEFT JOIN` with `COALESCE`. (This did not change any number in the findings above. It showed up on an edge case I tested on purpose.)
 
 ```diff
 - SELECT month, total_postings, remote_postings,
@@ -79,25 +82,6 @@ A unit test for a month with zero remote postings failed. The model used an inne
 
 ---
 
-## 🦆 Query the published warehouse
-
-No clone needed. Install the [DuckDB CLI](https://duckdb.org/install), then:
-
-```sql
-INSTALL httpfs;
-LOAD httpfs;
-ATTACH 'https://github.com/sneha-ae/dbt-duckdb-pipeline/releases/download/warehouse/prod.duckdb' AS jobs (READ_ONLY);
-
--- Check the finding yourself: rows vs distinct jobs
-SELECT count(*) AS rows_with_id, count(DISTINCT job_id) AS distinct_jobs
-FROM jobs.main.stg_raw__job_postings
-WHERE job_id IS NOT NULL;
-```
-
-Expected: 685,695 rows and 491,140 distinct jobs.
-
----
-
 ## 🧠 Decisions
 
 - **Views for staging, tables for marts.** Staging only cleans and renames, so a view is enough. The marts are what people query, so I made them tables.
@@ -106,38 +90,71 @@ Expected: 685,695 rows and 491,140 distinct jobs.
 - **A weekly CI run.** The data doesn't change, so the weekly run only confirms the pipeline still builds.
 - **Left out on purpose.** A dashboard and a salary or skills analysis. I wanted one finished, trustworthy project rather than several half-done ones.
 
+
+
+### 📌 Assumptions
+
+- A repeated `job_id` is treated as the same job. This is how the lifecycle table gets one row per job.
+- Job-level numbers cover the 685,695 rows that have a `job_id`.
+- "Days live" is measured from the first scrape to the last scrape.
+
 ---
 
 ## 💻 Run it yourself
 
+You need [Git](https://git-scm.com) and [uv](https://docs.astral.sh/uv/). The data download is about 85 MB.
+
 ```bash
+git clone https://github.com/sneha-ae/dbt-duckdb-pipeline.git
+cd dbt-duckdb-pipeline
 uv sync
 uv run python scripts/download_data.py
-cd analytics
-uv run dbt build --profiles-dir ../ci
+cd analytics && uv run dbt build --profiles-dir ../ci
 ```
 
-This is the same command CI runs. It should end with 14 total, 14 success (5 models, 6 tests, 3 unit tests).
-
+It should end with **14 total, 14 success**.
 
 ![dbt build output](img/build.png)
+
+Optional, to see the lineage graph locally (run these from the `analytics/` folder):
+
+```bash
+uv run dbt docs generate --profiles-dir ../ci
+uv run dbt docs serve --profiles-dir ../ci
+```
 
 ---
 
 ## 📁 Project layout
 
-```
+```text
 .
-├── .github/workflows/dbt_build.yml   # CI: build, test, publish
-├── analytics/                        # the dbt project
-│   ├── dbt_project.yml
+├── .github/workflows/dbt_build.yml  # CI
+├── analytics/                       # dbt project
 │   ├── models/
-│   │   ├── staging/                  # source + stg_raw__job_postings (view)
-│   │   └── marts/                    # 4 fct_ tables, contracts, unit tests
-│   └── tests/                        # reconciliation test
-├── ci/profiles.yml                   # DuckDB target used by Actions
-├── img/                              # README images
-├── scripts/download_data.py          # fetches the raw parquet
+│   │   ├── staging/                 # 1 view
+│   │   └── marts/                   # 4 tables
+│   └── tests/                       # reconciliation test
+├── ci/profiles.yml                  # CI target
+├── img/
+├── scripts/download_data.py         # downloads data
 ├── pyproject.toml
 └── uv.lock
 ```
+
+---
+
+## 📚 Data and credits
+
+| | |
+|---|---|
+| **Course** | Built from Luke Barousse's [*dbt for Data Analytics & Engineering*](https://github.com/lukebarousse/dbt_Analytics_Engineering_Course) (Project 1) |
+| **Data** | Job postings from [datanerd.tech](https://datanerd.tech), downloaded from the dataset release in Luke's course materials. The data is not stored in this repo: `scripts/download_data.py` fetches it into `data/raw/`, which Git ignores |
+| **What's in the course** | The starting pipeline: the raw parquet source, a job postings model, three summary models (jobs per month, top locations, monthly summary) and a GitHub Actions workflow |
+| **My additions** | The staging/marts structure, enforced contracts, unit tests, a reconciliation test, the `fct_job_posting_lifecycle` mart, the re-scrape analysis, CI on pull requests and this write-up |
+
+---
+
+## 👋 Contact
+
+[LinkedIn](https://www.linkedin.com/in/sneha-kasera) · [GitHub](https://github.com/sneha-ae)
