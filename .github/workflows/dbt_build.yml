@@ -1,4 +1,4 @@
-name: dbt build & publish
+name: dbt build 
 on:
   push:
     branches: [main]
@@ -8,7 +8,7 @@ on:
     - cron: '17 6 * * 1'    # Mondays: the pipeline runs while you sleep
   workflow_dispatch:        # and a manual Run button
 permissions:
-  contents: write           # lets the workflow update the release
+  contents: read          
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -19,9 +19,3 @@ jobs:
       - run: uv run python scripts/download_data.py
       - run: uv run dbt build --profiles-dir ../ci
         working-directory: analytics
-      - if: github.event_name != 'pull_request'
-        run: |
-          gh release create warehouse --notes "Warehouse — auto-built by dbt" || true
-          gh release upload warehouse data/prod.duckdb --clobber
-        env:
-          GH_TOKEN: ${{ github.token }}
