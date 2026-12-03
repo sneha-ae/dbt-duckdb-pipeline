@@ -1,28 +1,24 @@
-# 28% of These Job Postings Are Re-Scrapes
+# Why 692K Scraped Rows Represent Only 491K Identified Jobs
 
-### A dbt + DuckDB pipeline that counts jobs, not rows
+### A tested dbt + DuckDB pipeline that separates jobs from scrape rows
 
 [![dbt build](https://github.com/sneha-ae/dbt-duckdb-pipeline/actions/workflows/dbt_build.yml/badge.svg)](https://github.com/sneha-ae/dbt-duckdb-pipeline/actions/workflows/dbt_build.yml)
 
 
 ![Pipeline overview](img/overview.svg)
 
-I wanted to learn how to make a pipeline trustworthy, so I started by asking what one row in this dataset actually means.
+I wanted to learn what makes a data pipeline reliable, so I started with a basic question: what does one row in this dataset actually mean?
 
-The dataset has **691,950 rows**. Only **491,140** are different jobs. A scraper visits a job again and again while it stays online, and every visit becomes a row. Counting rows makes the market look about 40% bigger than it is.
+The dataset contains **691,950 rows**, but the same job can appear multiple times, often across different scrape days. Of the total rows, **685,695** have a **job_id**, representing just **491,140 distinct identified jobs**.
 
-So I built a pipeline that counts jobs, and added checks so it can be trusted: enforced contracts, unit tests, a reconciliation test, and CI on GitHub Actions. One unit test caught a real bug (see below).
+Counting rows instead of distinct identified jobs would overstate the job count by approximately **40%**.
+
+To fix this, I added a table with one row per job. I also added checks so the numbers can be verified: enforced contracts, unit tests, a reconciliation test, and CI on GitHub Actions. One unit test caught a real bug (see below).
 
 ---
 
 ## 🔎 Key finding
 
-```text
-All rows scraped    691,950  ████████████
-Rows with a job_id  685,695  ████████████
-Distinct jobs       491,140  █████████
-Re-scrapes          194,555  ███
-```
 
 | Metric | Value |
 |---|---|
@@ -31,10 +27,10 @@ Re-scrapes          194,555  ███
 | Distinct jobs | 491,140 |
 | Re-scraped rows (job already seen) | 194,555 (~28%) |
 | Average scrapes per job | 1.4 |
-| Longest a posting stayed live (first to last scrape) | 289 days |
-| Scrape days covered | 362 (2025-07-01 to 2026-06-30) |
+| Longest span a job was seen (first to last sighting, inclusive) | 289 days |
+| Days with scrape data | 362 (2025-07-01 to 2026-06-30) |
 
-6,255 rows have no `job_id`, so they are left out of the lifecycle mart. Every number above was checked against the built database.
+6,255 rows have no `job_id`, so they are excluded from the lifecycle mart. Every number above was checked against the built database.
 
 ---
 
@@ -46,8 +42,8 @@ Re-scrapes          194,555  ███
 | Enforced contracts | Column names and types fixed on all 4 marts | [marts yml](analytics/models/marts/_marts__models.yml) |
 | Unit tests | 3 tests on `fct_monthly_summary` | [unit tests](analytics/models/marts/_marts__unit_tests.yml) |
 | Reconciliation test | Summary total must equal the staging row count | [test](analytics/tests/assert_summary_matches_staging.sql) |
-| Original mart | One row per job, with first and last seen | [lifecycle mart](analytics/models/marts/fct_job_posting_lifecycle.sql) |
-| CI | Builds and tests on pull requests, pushes to `main` and every week | [workflow](.github/workflows/dbt_build.yml) |
+| New mart | One row per job, with first and last seen dates | [lifecycle mart](analytics/models/marts/fct_job_posting_lifecycle.sql) |
+| CI | Builds and tests on pull requests, pushes to `main` and weekly | [workflow](.github/workflows/dbt_build.yml) |
 
 ---
 
@@ -55,19 +51,19 @@ Re-scrapes          194,555  ███
 
 ![Lineage graph](img/lineage.png)
 
-The raw parquet source feeds one staging view. Four mart tables are built from it, and the three unit tests sit on `fct_monthly_summary`.
+The raw parquet source feeds one staging view. Four mart tables are built from it, and the three unit tests cover `fct_monthly_summary`.
 
 ---
 
 ## ✅ Quality checks
 
-9 tests pass on every build: 3 unit tests, 1 reconciliation test, and 5 not-null / unique checks. Contracts add one more guard, because a changed column name or type fails the build.
+Every build runs 9 tests: 3 unit tests, 1 reconciliation test, and 5 not-null / unique checks. Contracts add another guard: if a column name or type changes, the build fails.
 
 ![dbt tests](img/tests.png)
 
 ### 🐛 A bug the unit tests caught
 
-A unit test for a month with zero remote postings failed. The model used an inner `JOIN`, which silently dropped any month with no remote postings. The fix was a `LEFT JOIN` with `COALESCE`. (This did not change any number in the findings above. It showed up on an edge case I tested on purpose.)
+A unit test for a month with no remote postings failed. The course's starting model used an inner `JOIN`, which silently dropped any month without remote postings. I fixed it with a `LEFT JOIN` and `COALESCE`. This did not change any number in the findings above; it only appeared in an edge case I tested on purpose.
 
 ```diff
 - SELECT month, total_postings, remote_postings,
@@ -82,21 +78,24 @@ A unit test for a month with zero remote postings failed. The model used an inne
 
 ---
 
-## 🧠 Decisions
+## 🧠 Design Decisions
 
-- **Views for staging, tables for marts.** Staging only cleans and renames, so a view is enough. The marts are what people query, so I made them tables.
+- **Views for staging, tables for marts.** Staging only cleans and renames, so a view is enough. Marts are what people query, so they are tables.
 - **Contracts and unit tests.** Contracts protect the shape of each table. Unit tests protect the logic, which is how I found the dropped-months bug.
-- **No source freshness check.** The dataset is a fixed archive, so a freshness check would warn forever. It also doesn't work with external parquet files.
-- **A weekly CI run.** The data doesn't change, so the weekly run only confirms the pipeline still builds.
-- **Left out on purpose.** A dashboard and a salary or skills analysis. I wanted one finished, trustworthy project rather than several half-done ones.
+- **No source freshness check.** The dataset is a fixed archive, so a freshness check would warn forever. 
+- **Weekly CI run.** Since the dataset is static, the scheduled run checks that the pipeline continues to build successfully with the current dependencies.
+- **Left out on purpose.** A dashboard and a salary or skills analysis. I chose to finish one project properly rather than start several.
 
+---
 
-
-### 📌 Assumptions
+### 📌 Assumptions and Limitations
 
 - A repeated `job_id` is treated as the same job. This is how the lifecycle table gets one row per job.
-- Job-level numbers cover the 685,695 rows that have a `job_id`.
-- "Days live" is measured from the first scrape to the last scrape.
+- Job-level numbers cover only the 685,695 rows that have a `job_id`. The 6,255 rows without one could be new jobs or repeats, so 491,140 is the count of distinct *identified* jobs.
+- Of the 194,555 repeated rows, 172,593 (89%) share the same `job_id` but appear on a different scrape day. The remaining 21,962 (11%) are additional rows for jobs already seen on that same day. I did not investigate the reasons for these same-day repeats.
+- The 289-day figure is the gap between a job's first and last sighting. It shows when the scraper saw a job, not how long the job was actually online.
+- If a company reposts a job under a new `job_id`, it counts as a new job here, so the real share of repeats may be higher than 28%.
+- I did not check whether a job's details (such as salary or title) change between scrapes.
 
 ---
 
@@ -150,7 +149,7 @@ uv run dbt docs serve --profiles-dir ../ci
 |---|---|
 | **Course** | Built from Luke Barousse's [*dbt for Data Analytics & Engineering*](https://github.com/lukebarousse/dbt_Analytics_Engineering_Course) (Project 1) |
 | **Data** | Job postings from [datanerd.tech](https://datanerd.tech), downloaded from the dataset release in Luke's course materials. The data is not stored in this repo: `scripts/download_data.py` fetches it into `data/raw/`, which Git ignores |
-| **What's in the course** | The starting pipeline: the raw parquet source, a job postings model, three summary models (jobs per month, top locations, monthly summary) and a GitHub Actions workflow |
+| **Provided by the course** | The starting pipeline: the raw parquet source, a job postings model, three summary models (jobs per month, top locations, monthly summary) and a GitHub Actions workflow |
 | **My additions** | The staging/marts structure, enforced contracts, unit tests, a reconciliation test, the `fct_job_posting_lifecycle` mart, the re-scrape analysis, CI on pull requests and this write-up |
 
 ---
